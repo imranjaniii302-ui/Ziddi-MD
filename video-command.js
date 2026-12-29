@@ -31,8 +31,22 @@
 //
 // Env (sab optional):
 //   INVIDIOUS_API_URLS=https://yt.chocolatemoo53.com,https://...
+//   PIPED_API_URLS=https://api.piped.private.coffee,https://...
+//   COBALT_API_URL=https://apni-cobalt-instance  (COBALT_API_KEY optional)
 //   MEDIA_MAX_MB=45
 //   MEDIA_TIMEOUT_MS=25000
+//
+// 2026-12-29 naya download chain (user: download API kaam nahi kar rahi):
+//   1) YTDL API v2 (nayi API, ytdl-neww.vercel.app, bina key) —
+//      .song/.video dono test pass 2026-12-29 (asal file download)
+//   2) Invidious (search + streams, local proxy)
+//   3) Piped API (nayi API: search + streams) — api.piped.private.coffee
+//      test pass 2026-12-29; purani Piped/Cobalt public instances band ya
+//      JWT mangti hain, is liye Cobalt sirf env wali apni instance se.
+//   4) Cobalt (sirf COBALT_API_URL env ho to)
+//   5) yt-dlp (host par ho, warna binary khud /tmp mein download)
+//   ffmpeg host par na ho to static ffmpeg bhi khud /tmp mein aa jata hai
+//   taake .video ka video+audio jud sake (pehle yahi fail hota tha).
 //
 // Wiring (config.js hook pehle se ye call karta hai, badalna nahi):
 //   const { handleVideoCommand } = require("./video-command");
@@ -45,6 +59,7 @@ const os = require("os");
 const path = require("path");
 
 const DEFAULT_INVIDIOUS = ["https://yt.chocolatemoo53.com"];
+const DEFAULT_PIPED = ["https://api.piped.private.coffee"];
 const INVIDIOUS_LIST_URL = "https://api.invidious.io/instances.json?sort_by=health";
 
 function envList(name, fallback) {
@@ -252,7 +267,34 @@ function ffmpegPath() {
   }
 }
 
-function muxVideoAudio(videoBuf, audioBuf) {
+// Host (Railway waghera) par ffmpeg aksar nahi hota, phir .video ka mux
+// fail ho jata tha. System ffmpeg na mile to static build ek dafa /tmp
+// mein download karke wahi istemal hota hai. FFMPEG_AUTO=0 se band.
+let ffmpegReady = null;
+function ensureFfmpeg(fetchImpl) {
+  if (ffmpegReady) return ffmpegReady;
+  ffmpegReady = (async () => {
+    const sys = ffmpegPath();
+    const ok = await new Promise((res) =>
+      execFile(sys, ["-version"], { timeout: 10000 }, (e) => res(!e))
+    );
+    if (ok) return sys;
+    if (process.env.FFMPEG_AUTO === "0") throw new Error("ffmpeg host par nahi hai");
+    const dest = path.join(os.tmpdir(), "ziddi-ffmpeg");
+    if (fs.existsSync(dest)) return dest;
+    const url =
+      process.env.FFMPEG_URL ||
+      "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.0/ffmpeg-linux-x64";
+    const buf = await downloadBuffer(fetchImpl, url, 120 * 1024 * 1024);
+    fs.writeFileSync(dest, buf, { mode: 0o755 });
+    return dest;
+  })();
+  ffmpegReady.catch(() => { ffmpegReady = null; });
+  return ffmpegReady;
+}
+
+async function muxVideoAudio(videoBuf, audioBuf, fetchImpl) {
+  const ff = await ensureFfmpeg(fetchImpl || getFetch({}));
   return new Promise((resolve, reject) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ziddi-media-"));
     const vPath = path.join(dir, "v.mp4");
@@ -269,7 +311,7 @@ function muxVideoAudio(videoBuf, audioBuf) {
       return reject(e);
     }
     execFile(
-      ffmpegPath(),
+      ff,
       ["-y", "-i", vPath, "-i", aPath, "-c", "copy", "-movflags", "+faststart", outPath],
       { timeout: 120000 },
       (err) => {
@@ -291,7 +333,175 @@ function muxVideoAudio(videoBuf, audioBuf) {
   });
 }
 
-function viaYtDlp(cmd, query, videoId, limit) {
+// ---- Nayi download API: YTDL API v2 (bina key) ----
+// Search ke liye pehle Invidious/Piped se video id, phir is API se
+// asal MP3/MP4 file. YTDL_API_URL env se badal sakte ho, YTDL_API=0 band.
+async function searchVideoId(fetchImpl, query, deps) {
+  try {
+    const bases = await invidiousBases(
+      fetchImpl,
+      (deps && deps.invidiousBases) || envList("INVIDIOUS_API_URLS", DEFAULT_INVIDIOUS)
+    );
+    for (const base of bases) {
+      try {
+        const search = await fetchJson(
+          fetchImpl,
+          base + "/api/v1/search?q=" + encodeURIComponent(query) + "&type=video"
+        );
+        const first = (search || []).find((i) => i && i.videoId);
+        if (first) return { id: first.videoId, title: first.title || "" };
+      } catch (e) {}
+    }
+  } catch (e) {}
+  for (const base of (deps && deps.pipedBases) || envList("PIPED_API_URLS", DEFAULT_PIPED)) {
+    try {
+      const search = await fetchJson(
+        fetchImpl,
+        base + "/search?q=" + encodeURIComponent(query) + "&filter=videos"
+      );
+      const first = ((search && search.items) || []).find(
+        (i) => i && i.url && /v=([\w-]{11})/.test(i.url)
+      );
+      if (first) return { id: first.url.match(/v=([\w-]{11})/)[1], title: first.title || "" };
+    } catch (e) {}
+  }
+  throw new Error("search mein video nahi mila");
+}
+
+async function ytdlApiResolve(cmd, query, videoId, fetchImpl, limit, deps) {
+  if (process.env.YTDL_API === "0") throw new Error("YTDL API band hai");
+  const base = (process.env.YTDL_API_URL || "https://ytdl-neww.vercel.app").replace(/\/$/, "");
+  let id = videoId;
+  let title = "";
+  if (!id) {
+    const found = await searchVideoId(fetchImpl, query, deps);
+    id = found.id;
+    title = found.title;
+  }
+  const route = cmd === "song" ? "/api/v2/ytmp3" : "/api/v2/ytmp4";
+  const data = await fetchJson(
+    fetchImpl,
+    base + route + "?url=" + encodeURIComponent(watchUrl(id))
+  );
+  const dl = data && (data.downloadUrl || data.download_url || data.url);
+  if (!data || data.success === false || !dl) {
+    throw new Error("YTDL API: " + ((data && data.error) || "download link nahi mila"));
+  }
+  const dlUrl = dl.startsWith("http") ? dl : base + dl;
+  const buffer = await downloadBuffer(fetchImpl, dlUrl, limit);
+  return { buffer, title: data.title || title || query, id, source: "YTDL API", ext: cmd === "song" ? "mp3" : "mp4" };
+}
+
+// ---- Piped API (search + streams) ----
+async function pipedResolve(cmd, query, videoId, fetchImpl, limit, bases) {
+  let lastError = null;
+  for (const base of bases) {
+    try {
+      let id = videoId;
+      let title = "";
+      if (!id) {
+        const search = await fetchJson(
+          fetchImpl,
+          base + "/search?q=" + encodeURIComponent(query) + "&filter=videos"
+        );
+        const first = ((search && search.items) || []).find(
+          (i) => i && i.url && /v=([\w-]{11})/.test(i.url)
+        );
+        if (!first) throw new Error("Piped search mein kuch nahi mila");
+        id = first.url.match(/v=([\w-]{11})/)[1];
+        title = first.title || "";
+      }
+      const data = await fetchJson(fetchImpl, base + "/streams/" + id);
+      title = (data && data.title) || title || query;
+      const audios = (data && data.audioStreams) || [];
+      const videos = (data && data.videoStreams) || [];
+      if (cmd === "song") {
+        const audio = audios
+          .filter((a) => a && a.url)
+          .sort((a, b) => Math.abs((a.bitrate || 0) - 128000) - Math.abs((b.bitrate || 0) - 128000))[0];
+        if (!audio) throw new Error("Piped audio stream nahi mila");
+        const buffer = await downloadBuffer(fetchImpl, audio.url, limit);
+        return { buffer, title, id, source: "Piped" };
+      }
+      const muxed = videos
+        .filter((v) => v && v.url && !v.videoOnly)
+        .sort((a, b) => qualityNumber(a.quality) - qualityNumber(b.quality));
+      const under = muxed.filter((v) => qualityNumber(v.quality) <= 480);
+      const pick = under.length ? under[under.length - 1] : muxed[0];
+      if (pick) {
+        const buffer = await downloadBuffer(fetchImpl, pick.url, limit);
+        return { buffer, title, id, source: "Piped" };
+      }
+      const vonly = videos
+        .filter((v) => v && v.url && v.videoOnly && /mp4/.test(String(v.mimeType || "")))
+        .sort((a, b) => qualityNumber(a.quality) - qualityNumber(b.quality));
+      const vunder = vonly.filter((v) => qualityNumber(v.quality) <= 480);
+      const vpick = vunder.length ? vunder[vunder.length - 1] : vonly[0];
+      const audio = audios.filter((a) => a && a.url)[0];
+      if (!vpick || !audio) throw new Error("Piped video/audio stream nahi mila");
+      const videoBuf = await downloadBuffer(fetchImpl, vpick.url, limit);
+      const audioBuf = await downloadBuffer(fetchImpl, audio.url, limit);
+      const buffer = await muxVideoAudio(videoBuf, audioBuf, fetchImpl);
+      if (buffer.length > limit) throw new Error("video bohat bari hai");
+      return { buffer, title, id, source: "Piped" };
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError || new Error("Piped band hai");
+}
+
+// ---- Cobalt (sirf apni instance, env se; public instances JWT mangti hain) ----
+async function cobaltResolve(cmd, query, videoId, fetchImpl, limit) {
+  const base = (process.env.COBALT_API_URL || "").replace(/\/$/, "");
+  if (!base) throw new Error("Cobalt env nahi hai");
+  if (!videoId) throw new Error("Cobalt ke liye YouTube link chahiye");
+  const headers = { "Content-Type": "application/json", Accept: "application/json" };
+  if (process.env.COBALT_API_KEY) headers.Authorization = "Api-Key " + process.env.COBALT_API_KEY;
+  const res = await fetchWithTimeout(fetchImpl, base + "/", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      url: watchUrl(videoId),
+      downloadMode: cmd === "song" ? "audio" : "auto",
+      audioFormat: "mp3",
+      videoQuality: "480",
+    }),
+  }, 60000);
+  const data = await res.json().catch(() => null);
+  const url = data && (data.url || (data.picker && data.picker[0] && data.picker[0].url));
+  if (!res.ok || !url) throw new Error("Cobalt " + res.status + " " + ((data && data.error && data.error.code) || ""));
+  const buffer = await downloadBuffer(fetchImpl, url, limit);
+  return { buffer, title: query, id: videoId, source: "Cobalt" };
+}
+
+// yt-dlp host par na ho to standalone binary ek dafa /tmp mein le aao.
+let ytdlpReady = null;
+function ensureYtDlp(fetchImpl) {
+  if (ytdlpReady) return ytdlpReady;
+  ytdlpReady = (async () => {
+    const ok = await new Promise((res) =>
+      execFile("yt-dlp", ["--version"], { timeout: 10000 }, (e) => res(!e))
+    );
+    if (ok) return "yt-dlp";
+    if (process.env.YTDLP_AUTO === "0") throw new Error("yt-dlp host par nahi hai");
+    const dest = path.join(os.tmpdir(), "ziddi-yt-dlp");
+    if (!fs.existsSync(dest)) {
+      const buf = await downloadBuffer(
+        fetchImpl,
+        process.env.YTDLP_URL ||
+          "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+        80 * 1024 * 1024
+      );
+      fs.writeFileSync(dest, buf, { mode: 0o755 });
+    }
+    return dest;
+  })();
+  ytdlpReady.catch(() => { ytdlpReady = null; });
+  return ytdlpReady;
+}
+
+function viaYtDlp(cmd, query, videoId, limit, fetchImpl) {
   return new Promise((resolve, reject) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ziddi-ytdlp-"));
     const cleanup = () => {
@@ -319,7 +529,8 @@ function viaYtDlp(cmd, query, videoId, limit) {
       "%(id)s",
       target,
     ];
-    execFile("yt-dlp", args, { timeout: 180000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+    ensureYtDlp(fetchImpl || getFetch({})).then((bin) =>
+    execFile(bin, args, { timeout: 180000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
         cleanup();
         return reject(err);
@@ -336,7 +547,7 @@ function viaYtDlp(cmd, query, videoId, limit) {
         cleanup();
         reject(e);
       }
-    });
+    })).catch(reject);
   });
 }
 
@@ -347,6 +558,13 @@ async function resolveMedia(cmd, query, deps) {
   const videoId = extractYouTubeId(query);
   const limit = deps.maxBytes || maxBytes();
   const errors = [];
+
+  try {
+    const found = await ytdlApiResolve(cmd, query, videoId, fetchImpl, limit, deps);
+    return { ok: true, buffer: found.buffer, title: found.title, id: found.id, source: found.source, ext: found.ext, watchUrl: watchUrl(found.id) };
+  } catch (e) {
+    errors.push("YTDL API: " + String((e && e.message) || e).slice(0, 160));
+  }
 
   try {
     const bases = await invidiousBases(
@@ -373,16 +591,33 @@ async function resolveMedia(cmd, query, deps) {
     if (!video || !audio) throw new Error("video/audio stream nahi mila");
     const videoBuf = await downloadBuffer(fetchImpl, video.url, limit);
     const audioBuf = await downloadBuffer(fetchImpl, audio.url, limit);
-    const buffer = await muxVideoAudio(videoBuf, audioBuf);
+    const buffer = await muxVideoAudio(videoBuf, audioBuf, fetchImpl);
     if (buffer.length > limit) throw new Error("video bohat bari hai (" + Math.round(buffer.length / 1048576) + " MB)");
     return { ok: true, buffer, title: found.title, id: found.id, source: found.source, watchUrl: watchUrl(found.id) };
   } catch (e) {
     errors.push(String((e && e.message) || e));
   }
 
+  try {
+    const found = await pipedResolve(
+      cmd, query, videoId, fetchImpl, limit,
+      deps.pipedBases || envList("PIPED_API_URLS", DEFAULT_PIPED)
+    );
+    return { ok: true, buffer: found.buffer, title: found.title, id: found.id, source: found.source, watchUrl: watchUrl(found.id) };
+  } catch (e) {
+    errors.push("Piped: " + String((e && e.message) || e).slice(0, 160));
+  }
+
+  try {
+    const found = await cobaltResolve(cmd, query, videoId, fetchImpl, limit);
+    return { ok: true, buffer: found.buffer, title: found.title, id: found.id, source: found.source, watchUrl: watchUrl(found.id) };
+  } catch (e) {
+    errors.push("Cobalt: " + String((e && e.message) || e).slice(0, 160));
+  }
+
   if (deps.useYtDlp !== false) {
     try {
-      const found = await viaYtDlp(cmd, query, videoId, limit);
+      const found = await viaYtDlp(cmd, query, videoId, limit, fetchImpl);
       return {
         ok: true,
         buffer: found.buffer,
@@ -526,9 +761,9 @@ async function handleVideoCommand(sock, msg, deps) {
           jid,
           {
             audio: result.buffer,
-            mimetype: "audio/mp4",
+            mimetype: result.ext === "mp3" ? "audio/mpeg" : "audio/mp4",
             ptt: false,
-            fileName: (result.title || query).slice(0, 80) + ".m4a",
+            fileName: (result.title || query).slice(0, 80) + "." + (result.ext || "m4a"),
           },
           { quoted: msg }
         );
@@ -580,5 +815,8 @@ module.exports = {
   extractYouTubeId,
   pickVideoFormat,
   pickAudioFormat,
+  pipedResolve,
+  ytdlApiResolve,
+  cobaltResolve,
   messageText,
 };
